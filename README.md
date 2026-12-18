@@ -1,137 +1,106 @@
-# Ohmydesk 插件模板
+# 外设电量（peripheral-battery）
 
-这是 [Ohmydesk](https://github.com/Heartestrella/Ohmydesk) 的标准第三方插件仓库模板。
-一个插件一个仓库；主仓库只维护 `static/plugins/plugins.json` 注册表，外部插件条目只登记仓库地址。
-客户端读取插件仓库最新稳定 `vX.Y.Z` tag 的 manifest，并把安装地址固定到该 tag。
+读取蓝牙外设、2.4G / 有线 HID 外设和本机电池的电量。**这个插件是 Python sidecar（T2 可信扩展）的参考实现**：
+插件主体仍然跑在 Worker 沙箱里，需要碰系统 BLE / HID 的部分交给自带的 Python 脚本。
 
-> 插件是 Ohmydesk 的同源 ES module，默认在 Web Worker 中执行，不能操作 DOM，也不能直接 `fetch`。
-> 网络、存储和 Native Host 能力都通过 `ctx` 宿主 API 提供。
+## 结构
 
-## 1. 用这个模板
+这是独立的第三方插件仓库，目录结构如下（`plugin.js`、`plugin.manifest.json` 位于仓库根目录）：
 
-1. 点击 GitHub 的 **Use this template**，创建你自己的插件仓库（**必须公开**，否则客户端无法通过 jsDelivr 读取）。
-2. 把本 `README.md` 改成你插件自己的说明文档。Ohmydesk 会自动探测仓库根目录的 `README.md`，
-   在安装确认框和插件设置页的安全渲染区显示它；不存在则不显示说明区。
-3. 改 `plugin.js` 和 `plugin.manifest.json`：
-   - `id`：kebab-case，全注册表唯一，发布后不要改，例如 `my-clock`
-   - `name` / `version` / `author` / `description` / `tags`
-   - `entry` 保持 `./plugin.js`，或指向仓库内其他 `.js` 入口
-4. 改 `package.json` 的 `version`，与 `plugin.manifest.json` 一致。
-5. 本地跑：
-
-```bash
-npm run check          # 结构、manifest、设置项
-npm run security:scan  # 后门 / 危险 API 静态扫描
-npm test               # 禁网 mock 下的运行时契约测试
+```
+peripheral-battery/
+├── plugin.js               # 视图与提醒；通过 ctx.sidecar.call('battery.scan') 取数
+├── plugin.manifest.json    # sidecar: { entry: "sidecar/main.py", timeoutMs: 15000 }
+└── sidecar/
+    ├── main.py             # Python 3.12；并行调度 BLE / HID，合并缓存与输出
+    ├── hidwin.py           # 纯 ctypes Win32 HID：枚举、Feature/OutputReport、overlapped 读写
+    ├── hid_protocols.py    # 各厂商 HID 协议帧构建 / 解析与探测流程
+    └── hid_catalog.py      # 通用电竞外设 VID:PID → 型号名对照表
 ```
 
-模板本身没有 runtime 依赖；插件必须是自包含的 ES module。
+插件通过注册表的 `source: repo` 条目分发。安装/更新时 Ohmydesk 宿主会把固定 tag 的插件目录
+下载到本机插件缓存，`sidecar.entry` 仍必须是插件目录内的相对 `.py` 路径——宿主会拒绝越界路径、
+绝对路径和非 `.py` 入口。运行时的 `plugin.js` 由客户端从 jsDelivr 固定 tag 加载。
 
-## 2. 能力声明
+## 权限
 
-`plugin.manifest.json` 是权限的唯一来源。未声明的能力会在运行时被宿主拒绝；`plugin.js` 里
-`export const manifest` 仅用于单文件分发兼容，字段必须与 sidecar manifest 保持一致。
-
-```json
-{
-  "cors": ["https://api.example.com"],
-  "apis": ["http", "storage"],
-  "nativeHost": []
-}
-```
-
-| 字段 | 作用 |
+| 能力 | 说明 |
 | --- | --- |
-| `cors` | `ctx.fetchJson` / `ctx.fetchText` 允许访问的 origin；`"*"` 为高危 |
-| `apis` | `http`、`storage`、`media`、`openExternal`、`clipboard`、`notify`、`*` |
-| `nativeHost` | Native Host 能力声明，不代表外部进程。按实际用到的 op 声明，例如 `sysinfo`、`shortcuts`、`launch`、`lyrics`、`media`、`convert`、`http` |
-| `sidecar` | 可选。声明自带的 Python sidecar：`{ "entry": "sidecar/main.py", "timeoutMs": 15000 }` |
-| `settings` / `settingsHtml` | 插件设置面板声明；`settingsHtml` 会被宿主清洗，禁止脚本、iframe 和内联事件 |
+| `sidecar` | 以当前用户身份启动 Python 进程，manifest 自动判定为 **high** |
+| `storage` | 低电量提醒的 30 分钟去重时间戳 |
+| `notify` | 低于阈值时发一条提醒 |
 
-`risk` 由权限计算：当前空权限模板为 `low`；加入 `http`、`storage` 等权限仍为 `low`，
-声明 `openExternal` / `notify` / `clipboard` 或高风险 `nativeHost` op 时为 `medium`，
-出现 `*` 通配权限或 `sidecar` 时为 `high`。修改权限后同步更新 `risk`，否则 `security:scan` 或主仓库 CI 会报错。
+没有 `cors`、没有 `allowLocalNetwork`：所有数据都从 sidecar 的私有管道回来，不经过 HTTP，
+也不需要本机端口。
 
-### Python sidecar（可选）
+## 数据来源
 
-标准 API 覆盖不到的设备、文件或本地命令可以使用插件自带的 Python sidecar。sidecar 不是沙箱：
-脚本以当前用户权限运行，manifest 一旦声明 `sidecar` 就会被判定为 `high` 风险并在安装时提示。
+- **BLE**：`Windows.Devices.Bluetooth` → GATT Battery Service `0x180F` / `0x2A19`。
+  只有**配对过**的设备才会被枚举。
+- **HID 厂商协议**：Win32 HID（只发查询帧 / 只读 Feature 或 Input Report，不写配置），覆盖
+  2.4G 接收器与有线外设。当前支持：
+  - 雷蛇 Razer（`0x1532`，90/91B Feature 控制帧 `07:80` 电量、`07:84` 充电）
+  - 罗技 Logitech HID++ 2.0 / 1.0（`0x046D`，Unifying / Bolt / Lightspeed 接收器多槽位，
+    0x1004 / 0x1000 / 0x1001 电量特性与 1.0 寄存器回退）
+  - CompX 公版键盘（`3554:FA09`，20B `0x4A` 帧）
+  - VGN / CompX 17B 鼠标（`0x3554` 非 FA09，17B 握手 + 电量帧）
+  - SinoWealth 20B（`258A:01BB` MCHOSE Z75S、`41E4:2004` G98V2）
+  - ATK Beken 17B（`373B:11D9` Interrupt Out，含 A9 Ultimate 身份识别）
+  - Pulsar / ATK / VXE 17B command-`0x04` 电量帧（含 `373B:10C9` ATK A9 SE，以及已知的 X2 V2 Mini、VXE R1 SE+、R1 Pro Max、X2 CrazyLight Mini 接收器/有线 PID）
+  - ATK A87 PRO（`373B:111F`，33B `02 96 24` 查询）
+  - VXE 蜻蜓 R1 星闪版（`373B:1216 / 124C`，64B BITMOUSE `0x07/0x0F`）
+  - MCHOSE 4D 帧鼠标（`3837` 白名单，`0x0900` 设备信息）；MCHOSE G87 V2 / K99 V3（`3837:3033 / 2020`，65B 性能帧）
+  - Keychron M6（`3434:D026 / D060`，Link-KM `0xB3 / 0xB5`）
+  - 雷柏 MT760 办公协议（`24AE:1870`，`FF00/000E` 32B）与 19B 实时遥测
+  - XCTECH 33B（`249A:5C2F`、`248A:5C2E/5D2E`，Acer OMR / Valkyrie VK M3 等）
+  - Valkyrie 瓦尔基里（`374A / 347A`，`0xF7` 状态帧）
+  - 通用电竞协议：CompX `0x83` 64B Feature（Lamzu / Pulsar / WLMouse / Attack Shark 等 115 款型号名）、
+    Vaxee 64B 页面、Angry Miao RACE 62B、ATK 其它 PID 的 Beken 17B Feature
+- **本机电池**：`kernel32!GetSystemPowerStatus`，台式机没有电池时自动跳过。
 
-- 插件仓库必须是目录形式，`sidecar.entry` 必须是仓库内相对 `.py` 路径，拒绝绝对路径、`..` 和越界符号链接。
-- 客户端安装/更新时会把固定 tag 的仓库压缩包下载并校验到本机插件缓存，再拉起 sidecar。
-- 运行环境是内置 embeddable Python 3.12，没有 pip；纯 Python 依赖放到 `sidecar/vendor/` 并自行加入 `sys.path`。
+BLE 与 HID 在 sidecar 中并行扫描（HID 自带约 6 秒时间预算，超时会给出 warning 而不阻塞），
+结果统一缓存 60 秒。PowerShell 只作为 WinRT 的调用壳，单次 BLE 扫描限制 8 秒；
+宿主超时 15 秒。
 
-完整协议见主仓库 [`docs/PLUGIN-SPEC.md`](https://github.com/Heartestrella/Ohmydesk/blob/main/docs/PLUGIN-SPEC.md)，
-发布流程见 [`docs/PLUGIN-PUBLISHING.md`](https://github.com/Heartestrella/Ohmydesk/blob/main/docs/PLUGIN-PUBLISHING.md)。
+## 设置
 
-## 3. 首次收录
+- `threshold`：低电量提醒阈值，默认 20。
+- `notify`：低电量提醒开关，默认开启；30 分钟内不重复提醒。
+- `includeSystem`：是否包含笔记本内置电池，默认关闭。
+- `includeHid`：是否读取 HID 外设厂商协议电量，默认开启；遇到兼容问题可单独关闭，不影响 BLE。
+
+## 本地验证
 
 ```bash
-git add -A
-git commit -m "feat: my plugin v0.1.0"
-git tag v0.1.0
-git push origin main --tags
+# 结构检查 + 安全扫描 + 禁网契约测试（与 CI 一致）
+npm run check
+npm run security:scan
+npm test
 
-npm run registry:entry
+# 生成主仓库注册表条目
+npm run registry:entry -- --repo ohmydesk/ohmydesk_battery
 ```
 
-最后一条命令会输出一条 repo-only 注册表条目：
+Python sidecar 的协议与 HID 单元测试仍放在 Ohmydesk 主仓库的 `scripts/test_hid_battery.py`，
+由宿主联调时运行。
 
-```json
-{
-  "source": "repo",
-  "repo": "your-name/ohmydesk-plugin-my-clock"
-}
-```
+## 发布到 Ohmydesk 插件目录
 
-把这一条加到主仓库 `static/plugins/plugins.json` 的 `plugins` 数组里，然后向
-[Heartestrella/Ohmydesk](https://github.com/Heartestrella/Ohmydesk) 提 PR：
+1. 本插件独立托管在 GitHub 仓库 `ohmydesk/ohmydesk_battery`。
+2. 打稳定 tag，例如 `git tag v0.2.0 && git push origin v0.2.0`。Ohmydesk 客户端会把安装地址固定到
+   jsDelivr 解析出的 tag，并按同一 tag 下载仓库压缩包缓存 sidecar。
+3. 在 `Heartestrella/Ohmydesk` 的 `static/plugins/plugins.json` 里增加一个只含仓库地址的条目：
 
-1. 检查 diff 只动 `static/plugins/plugins.json`，且只新增/删除一条；
-2. 检查 `repo` 是公开 GitHub 仓库，并解析最新稳定 `vX.Y.Z` tag；
-3. 检出该 tag，校验 `manifest.version` 与 tag 一致、`manifest.entry` 与条目一致；
-4. 拒绝 `commit` / `sha256` / `version` / `permissions` 等漂移字段；
-5. 跑 Ohmydesk 的结构检查、后门扫描和 Docker 禁网契约测试；
-6. 输出权限与风险摘要，并请求 Copilot code review。
+   ```json
+   { "source": "repo", "repo": "ohmydesk/ohmydesk_battery" }
+   ```
 
-合并后注册表只记录仓库地址。**以后发版不需要再改 `plugins.json`。**
+4. 向主仓库提 PR，通过 CI 审查后即可在设置 → 插件 → 未安装中安装；以后发版只需打新 tag。
 
-## 4. 更新与删除
+## 已知限制
 
-- **更新**：改代码 → 升 `version` → `git tag vX.Y.Z` → `git push origin main --tags`。客户端打开插件页时会读
-  `@latest` 对应的最新稳定 tag，发现新版本后显示“更新”；用户点更新、确认权限变化后才切换。
-- **权限变化**：主仓库 CI 只在首次收录时审查；后续版本由插件仓库自己的 CI / CodeQL / Copilot review
-  把关，客户端在更新确认框里展示新旧 manifest 的权限差异并要求确认。
-- **删除**：向主仓库单独 PR 删除该 `repo` 条目，维护者加 `allow-remove` 标签。
-- tag 必须是稳定的 `vX.Y.Z`；预发布 tag 不会被注册表 CI 或客户端选中。
-- `README.md` 修改随新 tag 生效；客户端在安装确认框和插件设置页重新探测并渲染。
-
-## 5. 安全边界
-
-- CI 是确定性检查，不是沙箱；它不能证明插件绝对安全。
-- 主仓库 CI 只在**首次收录**时审查最新 tag；后续版本不会再次经过主仓库 CI。
-- 插件在 Worker 里执行，Worker 不是浏览器级安全边界；不要安装来源不明的插件。
-- 声明 `sidecar` 的插件会运行仓库内的 Python 脚本，权限等同于当前用户；只接受你信任来源的插件。
-- 建议插件仓库开启 tag protection / branch protection，避免 tag 被强推改写。
-- `security-scan.mjs` 覆盖常见后门模式，但会被高级混淆绕过；CodeQL、Copilot review 和维护者人工审查是补充。
-- 插件仓库必须公开（jsDelivr 只能拉公开仓库）；第三方 CDN 可用性不由主仓库保证。
-- 不要向插件仓库提交 Token、Cookie、私钥或个人凭据。
-
-## 6. 目录
-
-```
-plugin.js                 # 插件入口，export default { run(ctx) }
-plugin.manifest.json      # 权限与元数据（唯一来源）
-README.md                 # 插件说明，安装/设置页自动渲染；发布前替换为你的插件文档
-scripts/check.mjs         # 结构检查
-scripts/security-scan.mjs # 后门/危险 API 扫描（含 sidecar 校验）
-scripts/contract-test.mjs # 禁网 mock 契约测试
-scripts/registry-entry.mjs# 生成 plugins.json 条目
-.github/workflows/ci.yml  # 测试 + CodeQL
-.github/workflows/copilot-review.yml # 请求 Copilot review
-sidecar/                  # 可选：Python sidecar 入口与依赖
-```
-
-## License
-
-MIT
+- HID 电量依赖各厂商的私有查询协议，同一型号不同固件版本可能不回应；扫描时会静默跳过失败设备。
+- 2.4G 无线设备休眠或未唤醒时接收器可能不回复；请移动一下鼠标 / 按一下键盘后刷新。
+- BLE 手柄、耳机如果固件不上报 `0x2A19`，扫不到电量；这是设备侧的问题。
+- 设备没连接过时 WinRT 会等满 1.2 秒再放弃；机器上完全没有配对设备时首次扫描约 1 秒，之后命中缓存。
+- 开机第一次调用要拉起 Python（约 0.3–1 秒，取决于杀毒软件），建议保留目录里默认的 15 秒超时。
