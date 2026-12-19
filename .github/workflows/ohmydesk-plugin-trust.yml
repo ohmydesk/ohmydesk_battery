@@ -50,7 +50,7 @@ jobs:
             -H "X-GitHub-OIDC-Token: ${oidc_token}" \
             -H 'Content-Type: application/json' \
             --data "${payload}")
-          jq '{ok,status,review_id,reasons}' response.json
+          jq '{ok,status,review_id,reasons,error,code}' response.json
           if [ "${status}" = 200 ] && [ "$(jq -r '.status' response.json)" = approved ]; then
             jq '.envelope' response.json > plugin-attestation.json
           elif [ "${status}" = 202 ]; then
