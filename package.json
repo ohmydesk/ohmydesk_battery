@@ -1,7 +1,7 @@
 {
   "name": "ohmydesk-plugin-peripheral-battery",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "description": "Ohmydesk 外设电量插件：蓝牙 / HID 外设与内置电池电量",
   "scripts": {
